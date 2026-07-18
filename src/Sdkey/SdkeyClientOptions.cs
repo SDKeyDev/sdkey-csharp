@@ -17,6 +17,14 @@ public sealed class SdkeyClientOptions
 {
     public required string ApiBaseUrl { get; init; }
     public required string AppId { get; init; }
+
+    /// <summary>
+    /// Exact application version string. Sent as <c>clientVersion</c> on session init
+    /// and client-auth calls; must match <c>applications.version</c> or the server
+    /// returns <c>APP_OUTDATED</c>.
+    /// </summary>
+    public required string AppVersion { get; init; }
+
     public required string AppPublicKeyB64 { get; init; }
 
     /// <summary>

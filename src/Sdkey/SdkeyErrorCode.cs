@@ -11,6 +11,7 @@ public enum SdkeyErrorCode
     ResponseSignatureInvalid,
     SessionMismatch,
     ClockSkew,
+    AuthFailed,
     Network,
     Unknown,
 }
@@ -28,6 +29,7 @@ public static class SdkeyErrorCodeExtensions
         SdkeyErrorCode.ResponseSignatureInvalid => "RESPONSE_SIGNATURE_INVALID",
         SdkeyErrorCode.SessionMismatch => "SESSION_MISMATCH",
         SdkeyErrorCode.ClockSkew => "CLOCK_SKEW",
+        SdkeyErrorCode.AuthFailed => "AUTH_FAILED",
         SdkeyErrorCode.Network => "NETWORK",
         _ => "UNKNOWN",
     };
@@ -40,6 +42,7 @@ public static class SdkeyErrorCodeExtensions
         "RESPONSE_SIGNATURE_INVALID" => SdkeyErrorCode.ResponseSignatureInvalid,
         "SESSION_MISMATCH" => SdkeyErrorCode.SessionMismatch,
         "CLOCK_SKEW" => SdkeyErrorCode.ClockSkew,
+        "AUTH_FAILED" => SdkeyErrorCode.AuthFailed,
         "NETWORK" => SdkeyErrorCode.Network,
         _ => SdkeyErrorCode.Unknown,
     };

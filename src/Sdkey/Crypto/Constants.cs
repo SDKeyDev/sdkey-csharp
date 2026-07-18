@@ -32,5 +32,8 @@ public static class Constants
         "HWID_MISMATCH",
         "DECRYPT_FAIL",
         "APP_DISABLED",
+        "APP_OUTDATED",
+        "HWID_BANNED",
+        "IP_BANNED",
     ];
 }

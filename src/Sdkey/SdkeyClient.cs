@@ -20,6 +20,7 @@ public sealed class SdkeyClient : IDisposable
 
     private readonly string _apiBaseUrl;
     private readonly string _appId;
+    private readonly string _appVersion;
     private readonly string _appPublicKeyB64;
     private readonly SdkeyHttpPost _httpPost;
     private readonly HttpClient? _ownedHttpClient;
@@ -31,8 +32,11 @@ public sealed class SdkeyClient : IDisposable
     public SdkeyClient(SdkeyClientOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.AppVersion);
+
         _apiBaseUrl = options.ApiBaseUrl.TrimEnd('/');
         _appId = options.AppId;
+        _appVersion = options.AppVersion;
         _appPublicKeyB64 = options.AppPublicKeyB64;
 
         if (options.HttpPost is not null)
@@ -70,6 +74,7 @@ public sealed class SdkeyClient : IDisposable
                 {
                     ["appId"] = _appId,
                     ["clientNonceB64"] = Encoding.BytesToBase64(clientNonce),
+                    ["clientVersion"] = _appVersion,
                 },
                 cancellationToken).ConfigureAwait(false);
         }
@@ -84,12 +89,9 @@ public sealed class SdkeyClient : IDisposable
 
         if (status < 200 || status >= 300 || !success)
         {
-            var error = body.ValueKind == JsonValueKind.Object
-                && body.TryGetProperty("error", out var errProp)
-                && errProp.ValueKind == JsonValueKind.String
-                    ? errProp.GetString()!
-                    : "session init failed";
-            throw new SdkeyError(SdkeyErrorCode.InitFailed, error);
+            var error = GetOptionalString(body, "error") ?? "session init failed";
+            var serverCode = GetOptionalString(body, "code");
+            throw new SdkeyError(SdkeyErrorCode.InitFailed, error, serverCode: serverCode);
         }
 
         var sessionId = body.GetProperty("sessionId").GetString()
@@ -129,9 +131,13 @@ public sealed class SdkeyClient : IDisposable
         return _session;
     }
 
+    /// <summary>
+    /// Sealed license validate. <paramref name="hwid"/> is optional; when omitted the JSON
+    /// key is not sent (web clients).
+    /// </summary>
     public async Task<ValidateResult> ValidateAsync(
         string licenseKey,
-        string hwid,
+        string? hwid = null,
         CancellationToken cancellationToken = default)
     {
         if (_session is null || _publicKey is null)
@@ -145,12 +151,15 @@ public sealed class SdkeyClient : IDisposable
         var validateNonce = RandomNumberGenerator.GetBytes(Constants.ValidateNonceBytes);
         var inner = new Dictionary<string, object?>
         {
-            ["hwid"] = hwid,
             ["licenseKey"] = licenseKey,
             ["nonce"] = Encoding.BytesToBase64(validateNonce),
             ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             ["v"] = Constants.ProtocolVersion,
         };
+        if (!string.IsNullOrEmpty(hwid))
+        {
+            inner["hwid"] = hwid;
+        }
 
         var innerJson = JsonSerializer.Serialize(inner, JsonOptions);
         var sealedEnvelope = Seal.SealAesGcm(
@@ -189,7 +198,10 @@ public sealed class SdkeyClient : IDisposable
             }
 
             var error = GetOptionalString(envelope, "error") ?? "invalid validate response";
-            throw new SdkeyError(SdkeyErrorCode.ValidateResponseInvalid, error);
+            throw new SdkeyError(
+                SdkeyErrorCode.ValidateResponseInvalid,
+                error,
+                serverCode: GetOptionalString(envelope, "code"));
         }
 
         byte[] plainBytes;
@@ -248,8 +260,9 @@ public sealed class SdkeyClient : IDisposable
             && successProp.ValueKind == JsonValueKind.True;
         var status = GetOptionalString(plaintext, "status");
         var expiresAt = GetOptionalString(plaintext, "expiresAt");
+        var subscriptionTier = GetOptionalInt32(plaintext, "subscriptionTier");
 
-        return new ValidateResult(success, code, message, status, expiresAt, ts);
+        return new ValidateResult(success, code, message, status, expiresAt, subscriptionTier, ts);
     }
 
     public void Dispose()
@@ -305,5 +318,18 @@ public sealed class SdkeyClient : IDisposable
         }
 
         return prop.ValueKind == JsonValueKind.String ? prop.GetString() : prop.ToString();
+    }
+
+    private static int? GetOptionalInt32(JsonElement element, string name)
+    {
+        if (element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty(name, out var prop)
+            || prop.ValueKind != JsonValueKind.Number
+            || !prop.TryGetInt32(out var value))
+        {
+            return null;
+        }
+
+        return value;
     }
 }

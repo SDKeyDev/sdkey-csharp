@@ -30,12 +30,15 @@ public class ClientTests
     {
         var (privateKey, publicKeyB64) = GenerateEd25519Pair();
         const string appId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string appVersion = "1.0.0";
         const string sessionId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
         var serverNonce = RandomNumberGenerator.GetBytes(32);
         var hkdfSalt = RandomNumberGenerator.GetBytes(16);
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
         byte[]? capturedClientNonce = null;
+        string? capturedInitBody = null;
+        string? capturedValidateInner = null;
         var callCount = 0;
 
         Task<(int, JsonElement)> HttpPost(string url, object body, CancellationToken _)
@@ -46,6 +49,8 @@ public class ClientTests
 
             if (url.EndsWith("/api/v1/session/init", StringComparison.Ordinal))
             {
+                capturedInitBody = JsonSerializer.Serialize(body);
+                Assert.Equal(appVersion, bodyEl.GetProperty("clientVersion").GetString());
                 capturedClientNonce = Encoding.Base64ToBytes(
                     bodyEl.GetProperty("clientNonceB64").GetString()!);
 
@@ -83,13 +88,22 @@ public class ClientTests
                     Encoding.BytesToBase64(hkdfSalt),
                     appId);
 
+                var opened = Seal.OpenAesGcm(aesKey, new SealedEnvelope
+                {
+                    IvB64 = bodyEl.GetProperty("ivB64").GetString()!,
+                    CiphertextB64 = bodyEl.GetProperty("ciphertextB64").GetString()!,
+                    TagB64 = bodyEl.GetProperty("tagB64").GetString()!,
+                });
+                capturedValidateInner = System.Text.Encoding.UTF8.GetString(opened);
+
                 var plaintext = new Dictionary<string, object?>
                 {
                     ["success"] = true,
                     ["code"] = "OK",
-                    ["message"] = "valid",
+                    ["message"] = "validated",
                     ["status"] = "active",
                     ["expiresAt"] = null,
+                    ["subscriptionTier"] = 2,
                     ["sessionId"] = sessionId,
                     ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                     ["v"] = Constants.ProtocolVersion,
@@ -119,6 +133,7 @@ public class ClientTests
         {
             ApiBaseUrl = "https://api.example.test",
             AppId = appId,
+            AppVersion = appVersion,
             AppPublicKeyB64 = publicKeyB64,
             HttpPost = HttpPost,
         });
@@ -126,11 +141,148 @@ public class ClientTests
         var result = await client.ValidateAsync("SDKY-TEST-TEST-TEST-TEST", "hwid-1");
         Assert.True(result.Success);
         Assert.Equal("OK", result.Code);
+        Assert.Equal("validated", result.Message);
+        Assert.Equal(2, result.SubscriptionTier);
         Assert.NotNull(client.GetSession());
         Assert.Equal(sessionId, client.GetSession()!.SessionId);
         Assert.Equal(2, callCount);
+        Assert.Contains("clientVersion", capturedInitBody);
+        Assert.Contains("\"hwid\":\"hwid-1\"", capturedValidateInner);
 
         privateKey.Dispose();
+    }
+
+    [Fact]
+    public async Task OmitsHwidFromValidatePayloadWhenAbsent()
+    {
+        var (privateKey, publicKeyB64) = GenerateEd25519Pair();
+        const string appId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const string sessionId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        var serverNonce = RandomNumberGenerator.GetBytes(32);
+        var hkdfSalt = RandomNumberGenerator.GetBytes(16);
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        byte[]? capturedClientNonce = null;
+        string? capturedValidateInner = null;
+
+        Task<(int, JsonElement)> HttpPost(string url, object body, CancellationToken _)
+        {
+            using var bodyDoc = JsonDocument.Parse(JsonSerializer.Serialize(body));
+            var bodyEl = bodyDoc.RootElement.Clone();
+
+            if (url.EndsWith("/api/v1/session/init", StringComparison.Ordinal))
+            {
+                capturedClientNonce = Encoding.Base64ToBytes(
+                    bodyEl.GetProperty("clientNonceB64").GetString()!);
+
+                var hello = new Dictionary<string, object?>
+                {
+                    ["appId"] = appId,
+                    ["hkdfSaltB64"] = Encoding.BytesToBase64(hkdfSalt),
+                    ["serverNonceB64"] = Encoding.BytesToBase64(serverNonce),
+                    ["sessionId"] = sessionId,
+                    ["timestamp"] = timestamp,
+                    ["v"] = Constants.ProtocolVersion,
+                };
+
+                var response = new Dictionary<string, object?>
+                {
+                    ["success"] = true,
+                    ["hkdfSaltB64"] = hello["hkdfSaltB64"],
+                    ["serverNonceB64"] = hello["serverNonceB64"],
+                    ["sessionId"] = sessionId,
+                    ["timestamp"] = timestamp,
+                    ["signatureB64"] = SignPayload(privateKey, hello),
+                    ["v"] = Constants.ProtocolVersion,
+                };
+                return Task.FromResult((200, ToJsonElement(response)));
+            }
+
+            Assert.NotNull(capturedClientNonce);
+            var aesKey = Seal.DeriveSessionAesKey(
+                capturedClientNonce,
+                serverNonce,
+                Encoding.BytesToBase64(hkdfSalt),
+                appId);
+
+            var opened = Seal.OpenAesGcm(aesKey, new SealedEnvelope
+            {
+                IvB64 = bodyEl.GetProperty("ivB64").GetString()!,
+                CiphertextB64 = bodyEl.GetProperty("ciphertextB64").GetString()!,
+                TagB64 = bodyEl.GetProperty("tagB64").GetString()!,
+            });
+            capturedValidateInner = System.Text.Encoding.UTF8.GetString(opened);
+
+            var plaintext = new Dictionary<string, object?>
+            {
+                ["success"] = true,
+                ["code"] = "OK",
+                ["message"] = "validated",
+                ["status"] = "active",
+                ["expiresAt"] = null,
+                ["subscriptionTier"] = 0,
+                ["sessionId"] = sessionId,
+                ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                ["v"] = Constants.ProtocolVersion,
+            };
+
+            var sealedEnvelope = Seal.SealAesGcm(
+                aesKey,
+                System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(plaintext)));
+
+            return Task.FromResult((200, ToJsonElement(new Dictionary<string, object?>
+            {
+                ["sessionId"] = sessionId,
+                ["ivB64"] = sealedEnvelope.IvB64,
+                ["ciphertextB64"] = sealedEnvelope.CiphertextB64,
+                ["tagB64"] = sealedEnvelope.TagB64,
+                ["signatureB64"] = SignPayload(privateKey, plaintext),
+            })));
+        }
+
+        var client = new SdkeyClient(new SdkeyClientOptions
+        {
+            ApiBaseUrl = "https://api.example.test",
+            AppId = appId,
+            AppVersion = "1.0.0",
+            AppPublicKeyB64 = publicKeyB64,
+            HttpPost = HttpPost,
+        });
+
+        var result = await client.ValidateAsync("SDKY-TEST");
+        Assert.True(result.Success);
+        Assert.Equal(0, result.SubscriptionTier);
+        Assert.DoesNotContain("hwid", capturedValidateInner!);
+
+        privateKey.Dispose();
+    }
+
+    [Fact]
+    public async Task SurfacesServerErrorAndCodeOnInitFailure()
+    {
+        Task<(int, JsonElement)> HttpPost(string _, object __, CancellationToken ___)
+        {
+            return Task.FromResult((403, ToJsonElement(new Dictionary<string, object?>
+            {
+                ["success"] = false,
+                ["error"] = "Client version outdated",
+                ["code"] = "APP_OUTDATED",
+            })));
+        }
+
+        var (_, publicKeyB64) = GenerateEd25519Pair();
+        var client = new SdkeyClient(new SdkeyClientOptions
+        {
+            ApiBaseUrl = "https://api.example.test",
+            AppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            AppVersion = "0.0.1",
+            AppPublicKeyB64 = publicKeyB64,
+            HttpPost = HttpPost,
+        });
+
+        var err = await Assert.ThrowsAsync<SdkeyError>(() => client.InitAsync());
+        Assert.Equal("INIT_FAILED", err.Code);
+        Assert.Equal("Client version outdated", err.Message);
+        Assert.Equal("APP_OUTDATED", err.ServerCode);
     }
 
     [Fact]
@@ -170,6 +322,7 @@ public class ClientTests
         {
             ApiBaseUrl = "https://api.example.test",
             AppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            AppVersion = "1.0.0",
             AppPublicKeyB64 = publicKeyB64,
             HttpPost = HttpPost,
         });
@@ -230,6 +383,7 @@ public class ClientTests
         {
             ApiBaseUrl = "https://api.example.test",
             AppId = appId,
+            AppVersion = "1.0.0",
             AppPublicKeyB64 = publicKeyB64,
             HttpPost = HttpPost,
         });
