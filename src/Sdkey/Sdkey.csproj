@@ -7,15 +7,20 @@
     <RootNamespace>Sdkey</RootNamespace>
     <AssemblyName>Sdkey</AssemblyName>
     <Version>0.1.1</Version>
+    <PackageVersion>0.1.1</PackageVersion>
     <Authors>SDKey</Authors>
+    <Company>SDKey</Company>
     <Description>Official C# client for the SDKey license authentication protocol</Description>
     <PackageId>Sdkey</PackageId>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/SDKeyDev/sdkey-csharp</PackageProjectUrl>
     <RepositoryUrl>https://github.com/SDKeyDev/sdkey-csharp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
     <PackageTags>sdkey;license;authentication;ed25519;aes-gcm</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
 
