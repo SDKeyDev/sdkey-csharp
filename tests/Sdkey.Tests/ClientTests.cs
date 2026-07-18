@@ -399,6 +399,148 @@ public class ClientTests
         privateKey.Dispose();
     }
 
+    [Fact]
+    public async Task RegisterLoginAndUpgradeSendClientVersionAndOmitAbsentHwid()
+    {
+        string? registerBody = null;
+        string? loginBody = null;
+        string? upgradeBody = null;
+
+        Task<(int, JsonElement)> HttpPost(string url, object body, CancellationToken cancellationToken)
+        {
+            _ = cancellationToken;
+            var json = JsonSerializer.Serialize(body);
+            using var doc = JsonDocument.Parse(json);
+            var el = doc.RootElement;
+
+            Assert.Equal("1.2.3", el.GetProperty("clientVersion").GetString());
+            Assert.Equal("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", el.GetProperty("appId").GetString());
+            Assert.False(el.TryGetProperty("hwid", out _));
+
+            if (url.EndsWith("/api/v1/client/register", StringComparison.Ordinal))
+            {
+                registerBody = json;
+                Assert.Equal("player1", el.GetProperty("username").GetString());
+                Assert.Equal("password1", el.GetProperty("password").GetString());
+                return Task.FromResult((201, ToJsonElement(AuthSuccessBody())));
+            }
+
+            if (url.EndsWith("/api/v1/client/login", StringComparison.Ordinal))
+            {
+                loginBody = json;
+                Assert.Equal("player1", el.GetProperty("username").GetString());
+                Assert.Equal("password1", el.GetProperty("password").GetString());
+                return Task.FromResult((200, ToJsonElement(AuthSuccessBody())));
+            }
+
+            if (url.EndsWith("/api/v1/client/upgrade", StringComparison.Ordinal))
+            {
+                upgradeBody = json;
+                Assert.Equal("player1", el.GetProperty("username").GetString());
+                Assert.Equal("SDKY-NEW", el.GetProperty("licenseKey").GetString());
+                Assert.False(el.TryGetProperty("password", out _));
+                return Task.FromResult((200, ToJsonElement(AuthSuccessBody(tier: 2))));
+            }
+
+            return Task.FromResult((404, ToJsonElement(new Dictionary<string, object?> { ["error"] = "not found" })));
+        }
+
+        var (_, publicKeyB64) = GenerateEd25519Pair();
+        var client = new SdkeyClient(new SdkeyClientOptions
+        {
+            ApiBaseUrl = "https://api.example.test",
+            AppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            AppVersion = "1.2.3",
+            AppPublicKeyB64 = publicKeyB64,
+            HttpPost = HttpPost,
+        });
+
+        var registered = await client.RegisterAsync(new RegisterParams
+        {
+            Username = "player1",
+            Password = "password1",
+            LicenseKey = "SDKY-OLD",
+        });
+        Assert.Equal("tok", registered.SessionToken);
+        Assert.Equal(1, registered.License!.SubscriptionTier);
+        Assert.NotNull(registerBody);
+
+        var loggedIn = await client.LoginAsync(new LoginParams
+        {
+            Username = "player1",
+            Password = "password1",
+        });
+        Assert.Equal("player1", loggedIn.User.Username);
+        Assert.NotNull(loginBody);
+
+        var upgraded = await client.UpgradeAsync(new UpgradeParams
+        {
+            Username = "player1",
+            LicenseKey = "SDKY-NEW",
+        });
+        Assert.Equal(2, upgraded.License!.SubscriptionTier);
+        Assert.DoesNotContain("password", upgradeBody!);
+    }
+
+    [Fact]
+    public async Task SurfacesServerErrorAndCodeOnAuthFailure()
+    {
+        Task<(int, JsonElement)> HttpPost(string _, object __, CancellationToken ___)
+        {
+            return Task.FromResult((403, ToJsonElement(new Dictionary<string, object?>
+            {
+                ["success"] = false,
+                ["error"] = "License tier must be higher than the current tier",
+                ["code"] = "TIER_NOT_HIGHER",
+            })));
+        }
+
+        var (_, publicKeyB64) = GenerateEd25519Pair();
+        var client = new SdkeyClient(new SdkeyClientOptions
+        {
+            ApiBaseUrl = "https://api.example.test",
+            AppId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            AppVersion = "1.0.0",
+            AppPublicKeyB64 = publicKeyB64,
+            HttpPost = HttpPost,
+        });
+
+        var err = await Assert.ThrowsAsync<SdkeyError>(() => client.UpgradeAsync(new UpgradeParams
+        {
+            Username = "player1",
+            LicenseKey = "SDKY-LOW",
+        }));
+        Assert.Equal("AUTH_FAILED", err.Code);
+        Assert.Equal("License tier must be higher than the current tier", err.Message);
+        Assert.Equal("TIER_NOT_HIGHER", err.ServerCode);
+    }
+
+    private static Dictionary<string, object?> AuthSuccessBody(int tier = 1) => new()
+    {
+        ["success"] = true,
+        ["sessionToken"] = "tok",
+        ["expiresAt"] = "2026-01-01T00:00:00.000Z",
+        ["user"] = new Dictionary<string, object?>
+        {
+            ["id"] = "user-1",
+            ["username"] = "player1",
+            ["email"] = null,
+            ["applicationId"] = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        },
+        ["license"] = new Dictionary<string, object?>
+        {
+            ["id"] = "lic-1",
+            ["status"] = "active",
+            ["expiresAt"] = null,
+            ["subscriptionTier"] = tier,
+        },
+        ["session"] = new Dictionary<string, object?>
+        {
+            ["ip"] = "203.0.113.1",
+            ["hwid"] = null,
+        },
+    };
+
     private static JsonElement ToJsonElement(object value)
     {
         using var doc = JsonDocument.Parse(JsonSerializer.Serialize(value));

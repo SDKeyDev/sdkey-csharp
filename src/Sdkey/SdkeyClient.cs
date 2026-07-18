@@ -10,6 +10,7 @@ namespace Sdkey;
 /// SDKey license client.
 /// Flow: <see cref="InitAsync"/> (session handshake) → <see cref="ValidateAsync"/> (sealed request).
 /// <see cref="ValidateAsync"/> calls <see cref="InitAsync"/> automatically when no session exists.
+/// Also exposes plaintext client auth: <see cref="RegisterAsync"/>, <see cref="LoginAsync"/>, <see cref="UpgradeAsync"/>.
 /// </summary>
 public sealed class SdkeyClient : IDisposable
 {
@@ -265,12 +266,186 @@ public sealed class SdkeyClient : IDisposable
         return new ValidateResult(success, code, message, status, expiresAt, subscriptionTier, ts);
     }
 
+    /// <summary>Register a user via plaintext <c>POST /api/v1/client/register</c>.</summary>
+    public Task<ClientAuthResult> RegisterAsync(
+        RegisterParams parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Password);
+
+        var body = new Dictionary<string, object?>
+        {
+            ["appId"] = _appId,
+            ["username"] = parameters.Username,
+            ["password"] = parameters.Password,
+            ["clientVersion"] = _appVersion,
+        };
+        if (!string.IsNullOrEmpty(parameters.Email))
+        {
+            body["email"] = parameters.Email;
+        }
+
+        if (!string.IsNullOrEmpty(parameters.LicenseKey))
+        {
+            body["licenseKey"] = parameters.LicenseKey;
+        }
+
+        if (!string.IsNullOrEmpty(parameters.Hwid))
+        {
+            body["hwid"] = parameters.Hwid;
+        }
+
+        return ClientAuthAsync("register", body, cancellationToken);
+    }
+
+    /// <summary>Log in via plaintext <c>POST /api/v1/client/login</c>.</summary>
+    public Task<ClientAuthResult> LoginAsync(
+        LoginParams parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Password);
+
+        var body = new Dictionary<string, object?>
+        {
+            ["appId"] = _appId,
+            ["username"] = parameters.Username,
+            ["password"] = parameters.Password,
+            ["clientVersion"] = _appVersion,
+        };
+        if (!string.IsNullOrEmpty(parameters.Hwid))
+        {
+            body["hwid"] = parameters.Hwid;
+        }
+
+        return ClientAuthAsync("login", body, cancellationToken);
+    }
+
+    /// <summary>
+    /// Upgrade the user's linked license via plaintext <c>POST /api/v1/client/upgrade</c>.
+    /// Sends username + license key only (no password).
+    /// </summary>
+    public Task<ClientAuthResult> UpgradeAsync(
+        UpgradeParams parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.LicenseKey);
+
+        var body = new Dictionary<string, object?>
+        {
+            ["appId"] = _appId,
+            ["username"] = parameters.Username,
+            ["licenseKey"] = parameters.LicenseKey,
+            ["clientVersion"] = _appVersion,
+        };
+        if (!string.IsNullOrEmpty(parameters.Hwid))
+        {
+            body["hwid"] = parameters.Hwid;
+        }
+
+        return ClientAuthAsync("upgrade", body, cancellationToken);
+    }
+
     public void Dispose()
     {
         if (_ownsHttpClient)
         {
             _ownedHttpClient?.Dispose();
         }
+    }
+
+    private async Task<ClientAuthResult> ClientAuthAsync(
+        string path,
+        Dictionary<string, object?> body,
+        CancellationToken cancellationToken)
+    {
+        int status;
+        JsonElement response;
+        try
+        {
+            (status, response) = await _httpPost(
+                $"{_apiBaseUrl}/api/v1/client/{path}",
+                body,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not SdkeyError)
+        {
+            throw new SdkeyError(SdkeyErrorCode.Network, $"client {path} request failed", ex);
+        }
+
+        var success = response.ValueKind == JsonValueKind.Object
+            && response.TryGetProperty("success", out var successProp)
+            && successProp.ValueKind == JsonValueKind.True;
+
+        if (status < 200 || status >= 300 || !success)
+        {
+            var error = GetOptionalString(response, "error") ?? $"client {path} failed";
+            var serverCode = GetOptionalString(response, "code");
+            throw new SdkeyError(SdkeyErrorCode.AuthFailed, error, serverCode: serverCode);
+        }
+
+        var sessionToken = GetOptionalString(response, "sessionToken")
+            ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing sessionToken");
+        var expiresAt = GetOptionalString(response, "expiresAt")
+            ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing expiresAt");
+
+        if (!response.TryGetProperty("user", out var userEl) || userEl.ValueKind != JsonValueKind.Object)
+        {
+            throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing user");
+        }
+
+        var user = new ClientAuthUser
+        {
+            Id = GetOptionalString(userEl, "id")
+                ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing user.id"),
+            Username = GetOptionalString(userEl, "username")
+                ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing user.username"),
+            Email = GetOptionalString(userEl, "email"),
+            ApplicationId = GetOptionalString(userEl, "applicationId")
+                ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing user.applicationId"),
+        };
+
+        ClientAuthLicense? license = null;
+        if (response.TryGetProperty("license", out var licenseEl)
+            && licenseEl.ValueKind == JsonValueKind.Object)
+        {
+            license = new ClientAuthLicense
+            {
+                Id = GetOptionalString(licenseEl, "id")
+                    ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing license.id"),
+                Status = GetOptionalString(licenseEl, "status")
+                    ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing license.status"),
+                ExpiresAt = GetOptionalString(licenseEl, "expiresAt"),
+                SubscriptionTier = GetOptionalInt32(licenseEl, "subscriptionTier") ?? 0,
+            };
+        }
+
+        if (!response.TryGetProperty("session", out var sessionEl)
+            || sessionEl.ValueKind != JsonValueKind.Object)
+        {
+            throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing session");
+        }
+
+        var session = new ClientAuthSession
+        {
+            Ip = GetOptionalString(sessionEl, "ip")
+                ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing session.ip"),
+            Hwid = GetOptionalString(sessionEl, "hwid"),
+        };
+
+        return new ClientAuthResult
+        {
+            SessionToken = sessionToken,
+            ExpiresAt = expiresAt,
+            User = user,
+            License = license,
+            Session = session,
+        };
     }
 
     private async Task<(int StatusCode, JsonElement Body)> DefaultHttpPostAsync(
