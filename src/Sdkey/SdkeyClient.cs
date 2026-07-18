@@ -1,0 +1,309 @@
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text.Json;
+using NSec.Cryptography;
+using Sdkey.Crypto;
+
+namespace Sdkey;
+
+/// <summary>
+/// SDKey license client.
+/// Flow: <see cref="InitAsync"/> (session handshake) → <see cref="ValidateAsync"/> (sealed request).
+/// <see cref="ValidateAsync"/> calls <see cref="InitAsync"/> automatically when no session exists.
+/// </summary>
+public sealed class SdkeyClient : IDisposable
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
+    private readonly string _apiBaseUrl;
+    private readonly string _appId;
+    private readonly string _appPublicKeyB64;
+    private readonly SdkeyHttpPost _httpPost;
+    private readonly HttpClient? _ownedHttpClient;
+    private readonly bool _ownsHttpClient;
+
+    private PublicKey? _publicKey;
+    private SessionState? _session;
+
+    public SdkeyClient(SdkeyClientOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _apiBaseUrl = options.ApiBaseUrl.TrimEnd('/');
+        _appId = options.AppId;
+        _appPublicKeyB64 = options.AppPublicKeyB64;
+
+        if (options.HttpPost is not null)
+        {
+            _httpPost = options.HttpPost;
+            _ownedHttpClient = null;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            _ownedHttpClient = options.HttpClient ?? new HttpClient();
+            _ownsHttpClient = options.HttpClient is null;
+            _httpPost = DefaultHttpPostAsync;
+        }
+    }
+
+    /// <summary>Active session, if any.</summary>
+    public SessionState? GetSession() => _session;
+
+    /// <summary>Drop the current session (next <see cref="ValidateAsync"/> will re-init).</summary>
+    public void ClearSession() => _session = null;
+
+    public async Task<SessionState> InitAsync(CancellationToken cancellationToken = default)
+    {
+        _publicKey = Seal.ImportPublicKey(_appPublicKeyB64);
+        var clientNonce = RandomNumberGenerator.GetBytes(Constants.ClientNonceBytes);
+
+        int status;
+        JsonElement body;
+        try
+        {
+            (status, body) = await _httpPost(
+                $"{_apiBaseUrl}/api/v1/session/init",
+                new Dictionary<string, object?>
+                {
+                    ["appId"] = _appId,
+                    ["clientNonceB64"] = Encoding.BytesToBase64(clientNonce),
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not SdkeyError)
+        {
+            throw new SdkeyError(SdkeyErrorCode.Network, "session init request failed", ex);
+        }
+
+        var success = body.ValueKind == JsonValueKind.Object
+            && body.TryGetProperty("success", out var successProp)
+            && successProp.ValueKind == JsonValueKind.True;
+
+        if (status < 200 || status >= 300 || !success)
+        {
+            var error = body.ValueKind == JsonValueKind.Object
+                && body.TryGetProperty("error", out var errProp)
+                && errProp.ValueKind == JsonValueKind.String
+                    ? errProp.GetString()!
+                    : "session init failed";
+            throw new SdkeyError(SdkeyErrorCode.InitFailed, error);
+        }
+
+        var sessionId = body.GetProperty("sessionId").GetString()
+            ?? throw new SdkeyError(SdkeyErrorCode.InitFailed, "missing sessionId");
+        var serverNonceB64 = body.GetProperty("serverNonceB64").GetString()
+            ?? throw new SdkeyError(SdkeyErrorCode.InitFailed, "missing serverNonceB64");
+        var hkdfSaltB64 = body.GetProperty("hkdfSaltB64").GetString()
+            ?? throw new SdkeyError(SdkeyErrorCode.InitFailed, "missing hkdfSaltB64");
+        var timestamp = body.GetProperty("timestamp").GetInt64();
+        var signatureB64 = body.GetProperty("signatureB64").GetString()
+            ?? throw new SdkeyError(SdkeyErrorCode.InitFailed, "missing signatureB64");
+
+        var hello = new Dictionary<string, object?>
+        {
+            ["appId"] = _appId,
+            ["hkdfSaltB64"] = hkdfSaltB64,
+            ["serverNonceB64"] = serverNonceB64,
+            ["sessionId"] = sessionId,
+            ["timestamp"] = timestamp,
+            ["v"] = Constants.ProtocolVersion,
+        };
+
+        if (!Seal.VerifySignature(_publicKey, hello, signatureB64))
+        {
+            throw new SdkeyError(
+                SdkeyErrorCode.HelloSignatureInvalid,
+                "hello signature verification failed");
+        }
+
+        var aesKey = Seal.DeriveSessionAesKey(
+            clientNonce,
+            Encoding.Base64ToBytes(serverNonceB64),
+            hkdfSaltB64,
+            _appId);
+
+        _session = new SessionState(sessionId, aesKey, serverNonceB64, hkdfSaltB64);
+        return _session;
+    }
+
+    public async Task<ValidateResult> ValidateAsync(
+        string licenseKey,
+        string hwid,
+        CancellationToken cancellationToken = default)
+    {
+        if (_session is null || _publicKey is null)
+        {
+            await InitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var session = _session!;
+        var publicKey = _publicKey!;
+
+        var validateNonce = RandomNumberGenerator.GetBytes(Constants.ValidateNonceBytes);
+        var inner = new Dictionary<string, object?>
+        {
+            ["hwid"] = hwid,
+            ["licenseKey"] = licenseKey,
+            ["nonce"] = Encoding.BytesToBase64(validateNonce),
+            ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            ["v"] = Constants.ProtocolVersion,
+        };
+
+        var innerJson = JsonSerializer.Serialize(inner, JsonOptions);
+        var sealedEnvelope = Seal.SealAesGcm(
+            session.AesKey,
+            System.Text.Encoding.UTF8.GetBytes(innerJson));
+
+        JsonElement envelope;
+        try
+        {
+            (_, envelope) = await _httpPost(
+                $"{_apiBaseUrl}/api/v1/licenses/validate",
+                new Dictionary<string, object?>
+                {
+                    ["sessionId"] = session.SessionId,
+                    ["ivB64"] = sealedEnvelope.IvB64,
+                    ["ciphertextB64"] = sealedEnvelope.CiphertextB64,
+                    ["tagB64"] = sealedEnvelope.TagB64,
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not SdkeyError)
+        {
+            throw new SdkeyError(SdkeyErrorCode.Network, "validate request failed", ex);
+        }
+
+        var ivB64 = GetOptionalString(envelope, "ivB64");
+        var ciphertextB64 = GetOptionalString(envelope, "ciphertextB64");
+        var tagB64 = GetOptionalString(envelope, "tagB64");
+        var signatureB64 = GetOptionalString(envelope, "signatureB64");
+
+        if (ivB64 is null || ciphertextB64 is null || tagB64 is null || signatureB64 is null)
+        {
+            if (GetOptionalString(envelope, "code") == "SESSION_EXPIRED")
+            {
+                ClearSession();
+            }
+
+            var error = GetOptionalString(envelope, "error") ?? "invalid validate response";
+            throw new SdkeyError(SdkeyErrorCode.ValidateResponseInvalid, error);
+        }
+
+        byte[] plainBytes;
+        try
+        {
+            plainBytes = Seal.OpenAesGcm(session.AesKey, new SealedEnvelope
+            {
+                IvB64 = ivB64,
+                CiphertextB64 = ciphertextB64,
+                TagB64 = tagB64,
+            });
+        }
+        catch (Exception ex)
+        {
+            throw new SdkeyError(
+                SdkeyErrorCode.ValidateResponseInvalid,
+                "failed to decrypt validate response",
+                ex);
+        }
+
+        using var plaintextDoc = JsonDocument.Parse(plainBytes);
+        var plaintext = plaintextDoc.RootElement.Clone();
+
+        if (!Seal.VerifySignature(publicKey, plaintext, signatureB64))
+        {
+            throw new SdkeyError(
+                SdkeyErrorCode.ResponseSignatureInvalid,
+                "response signature verification failed");
+        }
+
+        var responseSessionId = GetOptionalString(plaintext, "sessionId");
+        if (responseSessionId != session.SessionId)
+        {
+            throw new SdkeyError(SdkeyErrorCode.SessionMismatch, "sessionId mismatch");
+        }
+
+        if (!plaintext.TryGetProperty("timestamp", out var tsProp) || !tsProp.TryGetInt64(out var ts))
+        {
+            throw new SdkeyError(SdkeyErrorCode.ValidateResponseInvalid, "missing timestamp");
+        }
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (Math.Abs(now - ts) > Constants.ClockSkewSeconds)
+        {
+            throw new SdkeyError(SdkeyErrorCode.ClockSkew, "response clock skew");
+        }
+
+        var code = GetOptionalString(plaintext, "code") ?? "";
+        if (code == "SESSION_EXPIRED")
+        {
+            ClearSession();
+        }
+
+        var message = GetOptionalString(plaintext, "message") ?? "";
+        var success = plaintext.TryGetProperty("success", out var successProp)
+            && successProp.ValueKind == JsonValueKind.True;
+        var status = GetOptionalString(plaintext, "status");
+        var expiresAt = GetOptionalString(plaintext, "expiresAt");
+
+        return new ValidateResult(success, code, message, status, expiresAt, ts);
+    }
+
+    public void Dispose()
+    {
+        if (_ownsHttpClient)
+        {
+            _ownedHttpClient?.Dispose();
+        }
+    }
+
+    private async Task<(int StatusCode, JsonElement Body)> DefaultHttpPostAsync(
+        string url,
+        object body,
+        CancellationToken cancellationToken)
+    {
+        var client = _ownedHttpClient
+            ?? throw new InvalidOperationException("HttpClient is not configured");
+
+        using var content = new StringContent(
+            JsonSerializer.Serialize(body, JsonOptions),
+            System.Text.Encoding.UTF8,
+            "application/json");
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+        using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+        if (string.IsNullOrEmpty(raw))
+        {
+            return ((int)response.StatusCode, default);
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            return ((int)response.StatusCode, doc.RootElement.Clone());
+        }
+        catch (JsonException)
+        {
+            return ((int)response.StatusCode, default);
+        }
+    }
+
+    private static string? GetOptionalString(JsonElement element, string name)
+    {
+        if (element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty(name, out var prop)
+            || prop.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        return prop.ValueKind == JsonValueKind.String ? prop.GetString() : prop.ToString();
+    }
+}
