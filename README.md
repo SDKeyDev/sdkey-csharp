@@ -29,8 +29,8 @@ var client = new SdkeyClient(new SdkeyClientOptions
 
 try
 {
-    // HWID is optional — omit for web clients (JSON key is not sent).
-    var result = await client.ValidateAsync("SDKY-XXXX-XXXX-XXXX-XXXX", "machine-hwid");
+    // Desktop: bind the license to this machine. Web: omit hwid (JSON key is not sent).
+    var result = await client.ValidateAsync("SDKY-XXXX-XXXX-XXXX-XXXX", HardwareId.GetHardwareId());
     if (result.Success)
     {
         Console.WriteLine($"licensed {result.Status} tier={result.SubscriptionTier} {result.ExpiresAt}");
@@ -51,6 +51,23 @@ catch (SdkeyError err)
 ```
 
 `ValidateAsync` calls `InitAsync` automatically when no session exists. Sessions last ~15 minutes server-side; on `SESSION_EXPIRED` the client clears local state so the next call re-handshakes.
+
+### Hardware ID (`HardwareId.GetHardwareId`)
+
+Opt-in helper for desktop apps. It reads a stable OS machine identifier, SHA-256-hashes the UTF-8 bytes, and returns **lowercase hex** (64 chars):
+
+| OS | Source |
+|---|---|
+| Windows | `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` |
+| Linux | `/etc/machine-id`, else `/var/lib/dbus/machine-id` |
+| macOS | `IOPlatformUUID` via `ioreg` |
+
+```csharp
+var hwid = HardwareId.GetHardwareId();
+await client.ValidateAsync(licenseKey, hwid);
+```
+
+Do **not** call this for web clients — omit `hwid` so the server skips HWID lock / mismatch / HWID-ban checks. On unsupported platforms or when the ID is missing, the helper throws `SdkeyError` with code `HWID_UNAVAILABLE` (it never invents a random ID).
 
 ### Client auth (register / login / upgrade)
 
@@ -151,12 +168,13 @@ Per-app `responseMessages` can customize many strings. The SDK surfaces whatever
 - `ValidateAsync(licenseKey, hwid?)` — sealed validate; **always** decrypts then verifies the Ed25519 signature before trusting `success`
 - `RegisterAsync(params)` / `LoginAsync(params)` / `UpgradeAsync(params)` — plaintext `/api/v1/client/*`
 - `GetSession()` / `ClearSession()` — inspect or drop the local crypto session
+- `HardwareId.GetHardwareId()` — opt-in desktop HWID (SHA-256 hex); pass into validate / auth when binding to a machine
 
 ### Errors
 
 Protocol / transport failures throw `SdkeyError` with a `Code`:
 
-`INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `AUTH_FAILED` · `NETWORK`
+`INIT_FAILED` · `HELLO_SIGNATURE_INVALID` · `VALIDATE_RESPONSE_INVALID` · `RESPONSE_SIGNATURE_INVALID` · `SESSION_MISMATCH` · `CLOCK_SKEW` · `AUTH_FAILED` · `NETWORK` · `HWID_UNAVAILABLE`
 
 License denials on sealed validate (banned, HWID mismatch, etc.) return a normal `ValidateResult` with `Success = false` — they are not thrown.
 

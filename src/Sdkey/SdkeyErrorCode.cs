@@ -13,6 +13,7 @@ public enum SdkeyErrorCode
     ClockSkew,
     AuthFailed,
     Network,
+    HwidUnavailable,
     Unknown,
 }
 
@@ -31,6 +32,7 @@ public static class SdkeyErrorCodeExtensions
         SdkeyErrorCode.ClockSkew => "CLOCK_SKEW",
         SdkeyErrorCode.AuthFailed => "AUTH_FAILED",
         SdkeyErrorCode.Network => "NETWORK",
+        SdkeyErrorCode.HwidUnavailable => "HWID_UNAVAILABLE",
         _ => "UNKNOWN",
     };
 
@@ -44,6 +46,7 @@ public static class SdkeyErrorCodeExtensions
         "CLOCK_SKEW" => SdkeyErrorCode.ClockSkew,
         "AUTH_FAILED" => SdkeyErrorCode.AuthFailed,
         "NETWORK" => SdkeyErrorCode.Network,
+        "HWID_UNAVAILABLE" => SdkeyErrorCode.HwidUnavailable,
         _ => SdkeyErrorCode.Unknown,
     };
 }

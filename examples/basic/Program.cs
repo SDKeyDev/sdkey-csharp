@@ -14,7 +14,19 @@ var client = new SdkeyClient(new SdkeyClientOptions
 });
 
 var licenseKey = Environment.GetEnvironmentVariable("SDKEY_LICENSE_KEY") ?? "SDKY-XXXX-XXXX-XXXX-XXXX";
-var hwid = Environment.GetEnvironmentVariable("SDKEY_HWID"); // optional — omit for web
+// Desktop: HardwareId.GetHardwareId(). Web / omit: leave null (or set SDKEY_HWID).
+string? hwid = Environment.GetEnvironmentVariable("SDKEY_HWID");
+if (hwid is null && Environment.GetEnvironmentVariable("SDKEY_OMIT_HWID") != "1")
+{
+    try
+    {
+        hwid = HardwareId.GetHardwareId();
+    }
+    catch (SdkeyError)
+    {
+        // Unsupported platform / missing ID — validate without hwid.
+    }
+}
 
 try
 {
