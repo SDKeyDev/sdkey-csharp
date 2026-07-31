@@ -8,9 +8,9 @@ namespace Sdkey;
 
 /// <summary>
 /// SDKey license client.
-/// Flow: <see cref="InitAsync"/> (session handshake) → <see cref="ValidateAsync"/> (sealed request).
-/// <see cref="ValidateAsync"/> calls <see cref="InitAsync"/> automatically when no session exists.
-/// Also exposes plaintext client auth: <see cref="RegisterAsync"/>, <see cref="LoginAsync"/>, <see cref="UpgradeAsync"/>.
+/// Flow: <see cref="InitAsync"/> (session handshake) → sealed RPCs
+/// (<see cref="ValidateAsync"/>, <see cref="RegisterAsync"/>, <see cref="LoginAsync"/>, <see cref="UpgradeAsync"/>).
+/// Sealed methods call <see cref="InitAsync"/> automatically when no session exists.
 /// </summary>
 public sealed class SdkeyClient : IDisposable
 {
@@ -57,7 +57,7 @@ public sealed class SdkeyClient : IDisposable
     /// <summary>Active session, if any.</summary>
     public SessionState? GetSession() => _session;
 
-    /// <summary>Drop the current session (next <see cref="ValidateAsync"/> will re-init).</summary>
+    /// <summary>Drop the current session (next sealed call will re-init).</summary>
     public void ClearSession() => _session = null;
 
     public async Task<SessionState> InitAsync(CancellationToken cancellationToken = default)
@@ -141,19 +141,11 @@ public sealed class SdkeyClient : IDisposable
         string? hwid = null,
         CancellationToken cancellationToken = default)
     {
-        if (_session is null || _publicKey is null)
-        {
-            await InitAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        var session = _session!;
-        var publicKey = _publicKey!;
-
-        var validateNonce = RandomNumberGenerator.GetBytes(Constants.ValidateNonceBytes);
         var inner = new Dictionary<string, object?>
         {
             ["licenseKey"] = licenseKey,
-            ["nonce"] = Encoding.BytesToBase64(validateNonce),
+            ["nonce"] = Encoding.BytesToBase64(
+                RandomNumberGenerator.GetBytes(Constants.ValidateNonceBytes)),
             ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
             ["v"] = Constants.ProtocolVersion,
         };
@@ -161,6 +153,130 @@ public sealed class SdkeyClient : IDisposable
         {
             inner["hwid"] = hwid;
         }
+
+        var plaintext = await SealedRpcAsync("licenses/validate", inner, cancellationToken)
+            .ConfigureAwait(false);
+
+        var code = GetOptionalString(plaintext, "code") ?? "";
+        if (code == "SESSION_EXPIRED")
+        {
+            ClearSession();
+        }
+
+        var message = GetOptionalString(plaintext, "message") ?? "";
+        var success = plaintext.TryGetProperty("success", out var successProp)
+            && successProp.ValueKind == JsonValueKind.True;
+        var status = GetOptionalString(plaintext, "status");
+        var expiresAt = GetOptionalString(plaintext, "expiresAt");
+        var subscriptionTier = GetOptionalInt32(plaintext, "subscriptionTier");
+        var ts = plaintext.GetProperty("timestamp").GetInt64();
+
+        return new ValidateResult(success, code, message, status, expiresAt, subscriptionTier, ts);
+    }
+
+    /// <summary>Register a user via sealed <c>POST /api/v1/client/register</c>.</summary>
+    public Task<ClientAuthResult> RegisterAsync(
+        RegisterParams parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Password);
+
+        var fields = new Dictionary<string, object?>
+        {
+            ["username"] = parameters.Username,
+            ["password"] = parameters.Password,
+        };
+        if (!string.IsNullOrEmpty(parameters.Email))
+        {
+            fields["email"] = parameters.Email;
+        }
+
+        if (!string.IsNullOrEmpty(parameters.LicenseKey))
+        {
+            fields["licenseKey"] = parameters.LicenseKey;
+        }
+
+        if (!string.IsNullOrEmpty(parameters.Hwid))
+        {
+            fields["hwid"] = parameters.Hwid;
+        }
+
+        return ClientAuthAsync("register", fields, cancellationToken);
+    }
+
+    /// <summary>Log in via sealed <c>POST /api/v1/client/login</c>.</summary>
+    public Task<ClientAuthResult> LoginAsync(
+        LoginParams parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Password);
+
+        var fields = new Dictionary<string, object?>
+        {
+            ["username"] = parameters.Username,
+            ["password"] = parameters.Password,
+        };
+        if (!string.IsNullOrEmpty(parameters.Hwid))
+        {
+            fields["hwid"] = parameters.Hwid;
+        }
+
+        return ClientAuthAsync("login", fields, cancellationToken);
+    }
+
+    /// <summary>
+    /// Upgrade the user's linked license via sealed <c>POST /api/v1/client/upgrade</c>.
+    /// Sends username + license key only (no password).
+    /// </summary>
+    public Task<ClientAuthResult> UpgradeAsync(
+        UpgradeParams parameters,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
+        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.LicenseKey);
+
+        var fields = new Dictionary<string, object?>
+        {
+            ["username"] = parameters.Username,
+            ["licenseKey"] = parameters.LicenseKey,
+        };
+        if (!string.IsNullOrEmpty(parameters.Hwid))
+        {
+            fields["hwid"] = parameters.Hwid;
+        }
+
+        return ClientAuthAsync("upgrade", fields, cancellationToken);
+    }
+
+    public void Dispose()
+    {
+        if (_ownsHttpClient)
+        {
+            _ownedHttpClient?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Seal <paramref name="inner"/>, POST to <c>/api/v1/{path}</c>, then open → verify →
+    /// sessionId + skew. Caller honors <c>success</c> after crypto checks complete.
+    /// </summary>
+    private async Task<JsonElement> SealedRpcAsync(
+        string path,
+        Dictionary<string, object?> inner,
+        CancellationToken cancellationToken)
+    {
+        if (_session is null || _publicKey is null)
+        {
+            await InitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var session = _session!;
+        var publicKey = _publicKey!;
 
         var innerJson = JsonSerializer.Serialize(inner, JsonOptions);
         var sealedEnvelope = Seal.SealAesGcm(
@@ -171,7 +287,7 @@ public sealed class SdkeyClient : IDisposable
         try
         {
             (_, envelope) = await _httpPost(
-                $"{_apiBaseUrl}/api/v1/licenses/validate",
+                $"{_apiBaseUrl}/api/v1/{path}",
                 new Dictionary<string, object?>
                 {
                     ["sessionId"] = session.SessionId,
@@ -183,7 +299,7 @@ public sealed class SdkeyClient : IDisposable
         }
         catch (Exception ex) when (ex is not SdkeyError)
         {
-            throw new SdkeyError(SdkeyErrorCode.Network, "validate request failed", ex);
+            throw new SdkeyError(SdkeyErrorCode.Network, $"{path} request failed", ex);
         }
 
         var ivB64 = GetOptionalString(envelope, "ivB64");
@@ -198,9 +314,11 @@ public sealed class SdkeyClient : IDisposable
                 ClearSession();
             }
 
-            var error = GetOptionalString(envelope, "error") ?? "invalid validate response";
+            var error = GetOptionalString(envelope, "error") ?? $"invalid {path} response";
             throw new SdkeyError(
-                SdkeyErrorCode.ValidateResponseInvalid,
+                path.StartsWith("client/", StringComparison.Ordinal)
+                    ? SdkeyErrorCode.AuthFailed
+                    : SdkeyErrorCode.ValidateResponseInvalid,
                 error,
                 serverCode: GetOptionalString(envelope, "code"));
         }
@@ -218,8 +336,10 @@ public sealed class SdkeyClient : IDisposable
         catch (Exception ex)
         {
             throw new SdkeyError(
-                SdkeyErrorCode.ValidateResponseInvalid,
-                "failed to decrypt validate response",
+                path.StartsWith("client/", StringComparison.Ordinal)
+                    ? SdkeyErrorCode.AuthFailed
+                    : SdkeyErrorCode.ValidateResponseInvalid,
+                $"failed to decrypt {path} response",
                 ex);
         }
 
@@ -241,7 +361,11 @@ public sealed class SdkeyClient : IDisposable
 
         if (!plaintext.TryGetProperty("timestamp", out var tsProp) || !tsProp.TryGetInt64(out var ts))
         {
-            throw new SdkeyError(SdkeyErrorCode.ValidateResponseInvalid, "missing timestamp");
+            throw new SdkeyError(
+                path.StartsWith("client/", StringComparison.Ordinal)
+                    ? SdkeyErrorCode.AuthFailed
+                    : SdkeyErrorCode.ValidateResponseInvalid,
+                "missing timestamp");
         }
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -250,151 +374,43 @@ public sealed class SdkeyClient : IDisposable
             throw new SdkeyError(SdkeyErrorCode.ClockSkew, "response clock skew");
         }
 
-        var code = GetOptionalString(plaintext, "code") ?? "";
-        if (code == "SESSION_EXPIRED")
-        {
-            ClearSession();
-        }
-
-        var message = GetOptionalString(plaintext, "message") ?? "";
-        var success = plaintext.TryGetProperty("success", out var successProp)
-            && successProp.ValueKind == JsonValueKind.True;
-        var status = GetOptionalString(plaintext, "status");
-        var expiresAt = GetOptionalString(plaintext, "expiresAt");
-        var subscriptionTier = GetOptionalInt32(plaintext, "subscriptionTier");
-
-        return new ValidateResult(success, code, message, status, expiresAt, subscriptionTier, ts);
-    }
-
-    /// <summary>Register a user via plaintext <c>POST /api/v1/client/register</c>.</summary>
-    public Task<ClientAuthResult> RegisterAsync(
-        RegisterParams parameters,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(parameters);
-        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
-        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Password);
-
-        var body = new Dictionary<string, object?>
-        {
-            ["appId"] = _appId,
-            ["username"] = parameters.Username,
-            ["password"] = parameters.Password,
-            ["clientVersion"] = _appVersion,
-        };
-        if (!string.IsNullOrEmpty(parameters.Email))
-        {
-            body["email"] = parameters.Email;
-        }
-
-        if (!string.IsNullOrEmpty(parameters.LicenseKey))
-        {
-            body["licenseKey"] = parameters.LicenseKey;
-        }
-
-        if (!string.IsNullOrEmpty(parameters.Hwid))
-        {
-            body["hwid"] = parameters.Hwid;
-        }
-
-        return ClientAuthAsync("register", body, cancellationToken);
-    }
-
-    /// <summary>Log in via plaintext <c>POST /api/v1/client/login</c>.</summary>
-    public Task<ClientAuthResult> LoginAsync(
-        LoginParams parameters,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(parameters);
-        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
-        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Password);
-
-        var body = new Dictionary<string, object?>
-        {
-            ["appId"] = _appId,
-            ["username"] = parameters.Username,
-            ["password"] = parameters.Password,
-            ["clientVersion"] = _appVersion,
-        };
-        if (!string.IsNullOrEmpty(parameters.Hwid))
-        {
-            body["hwid"] = parameters.Hwid;
-        }
-
-        return ClientAuthAsync("login", body, cancellationToken);
-    }
-
-    /// <summary>
-    /// Upgrade the user's linked license via plaintext <c>POST /api/v1/client/upgrade</c>.
-    /// Sends username + license key only (no password).
-    /// </summary>
-    public Task<ClientAuthResult> UpgradeAsync(
-        UpgradeParams parameters,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(parameters);
-        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.Username);
-        ArgumentException.ThrowIfNullOrWhiteSpace(parameters.LicenseKey);
-
-        var body = new Dictionary<string, object?>
-        {
-            ["appId"] = _appId,
-            ["username"] = parameters.Username,
-            ["licenseKey"] = parameters.LicenseKey,
-            ["clientVersion"] = _appVersion,
-        };
-        if (!string.IsNullOrEmpty(parameters.Hwid))
-        {
-            body["hwid"] = parameters.Hwid;
-        }
-
-        return ClientAuthAsync("upgrade", body, cancellationToken);
-    }
-
-    public void Dispose()
-    {
-        if (_ownsHttpClient)
-        {
-            _ownedHttpClient?.Dispose();
-        }
+        return plaintext;
     }
 
     private async Task<ClientAuthResult> ClientAuthAsync(
         string path,
-        Dictionary<string, object?> body,
+        Dictionary<string, object?> fields,
         CancellationToken cancellationToken)
     {
-        int status;
-        JsonElement response;
-        try
+        var inner = new Dictionary<string, object?>(fields)
         {
-            (status, response) = await _httpPost(
-                $"{_apiBaseUrl}/api/v1/client/{path}",
-                body,
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not SdkeyError)
-        {
-            throw new SdkeyError(SdkeyErrorCode.Network, $"client {path} request failed", ex);
-        }
+            ["nonce"] = Encoding.BytesToBase64(
+                RandomNumberGenerator.GetBytes(Constants.ValidateNonceBytes)),
+            ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            ["v"] = Constants.ProtocolVersion,
+        };
 
-        var success = response.ValueKind == JsonValueKind.Object
-            && response.TryGetProperty("success", out var successProp)
+        var plaintext = await SealedRpcAsync($"client/{path}", inner, cancellationToken)
+            .ConfigureAwait(false);
+
+        var success = plaintext.TryGetProperty("success", out var successProp)
             && successProp.ValueKind == JsonValueKind.True;
 
-        if (status < 200 || status >= 300 || !success)
+        if (!success)
         {
-            var error = GetOptionalString(response, "error") ?? $"client {path} failed";
-            var serverCode = GetOptionalString(response, "code");
-            throw new SdkeyError(SdkeyErrorCode.AuthFailed, error, serverCode: serverCode);
+            var message = GetOptionalString(plaintext, "message")
+                ?? GetOptionalString(plaintext, "error")
+                ?? $"client {path} failed";
+            var serverCode = GetOptionalString(plaintext, "code");
+            throw new SdkeyError(SdkeyErrorCode.AuthFailed, message, serverCode: serverCode);
         }
 
-        var sessionToken = GetOptionalString(response, "sessionToken")
+        var sessionToken = GetOptionalString(plaintext, "sessionToken")
             ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing sessionToken");
-        var expiresAt = GetOptionalString(response, "expiresAt")
+        var expiresAt = GetOptionalString(plaintext, "expiresAt")
             ?? throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing expiresAt");
 
-        if (!response.TryGetProperty("user", out var userEl) || userEl.ValueKind != JsonValueKind.Object)
+        if (!plaintext.TryGetProperty("user", out var userEl) || userEl.ValueKind != JsonValueKind.Object)
         {
             throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing user");
         }
@@ -411,7 +427,7 @@ public sealed class SdkeyClient : IDisposable
         };
 
         ClientAuthLicense? license = null;
-        if (response.TryGetProperty("license", out var licenseEl)
+        if (plaintext.TryGetProperty("license", out var licenseEl)
             && licenseEl.ValueKind == JsonValueKind.Object)
         {
             license = new ClientAuthLicense
@@ -425,7 +441,7 @@ public sealed class SdkeyClient : IDisposable
             };
         }
 
-        if (!response.TryGetProperty("session", out var sessionEl)
+        if (!plaintext.TryGetProperty("session", out var sessionEl)
             || sessionEl.ValueKind != JsonValueKind.Object)
         {
             throw new SdkeyError(SdkeyErrorCode.AuthFailed, "missing session");

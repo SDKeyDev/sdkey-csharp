@@ -55,8 +55,8 @@ public sealed class ClientAuthSession
 }
 
 /// <summary>
-/// Success shape for register / login / upgrade (plaintext JSON).
-/// Failures throw <see cref="SdkeyError"/> with server <c>error</c> / <c>code</c>.
+/// Success shape for register / login / upgrade (from sealed response plaintext).
+/// Failures throw <see cref="SdkeyError"/> with server <c>message</c> / <c>code</c>.
 /// </summary>
 public sealed class ClientAuthResult
 {
