@@ -2,7 +2,7 @@
 
 Official C# client for [SDKey](https://docs.sdkey.dev) license authentication.
 
-Implements the sealed session protocol (Ed25519-verified handshake, HKDF session keys, AES-256-GCM validate) plus plaintext client auth (register / login / upgrade). See [PROTOCOL.md](./PROTOCOL.md).
+Implements the sealed session protocol (Ed25519-verified handshake, HKDF session keys, AES-256-GCM) for validate and client auth (register / login / upgrade). See [PROTOCOL.md](./PROTOCOL.md).
 
 ## Install
 
@@ -71,9 +71,12 @@ Do **not** call this for web clients — omit `hwid` so the server skips HWID lo
 
 ### Client auth (register / login / upgrade)
 
-These calls are **plaintext JSON** (not AES-sealed). They still send `appId` + `clientVersion`. Optional `hwid` follows the same omit-when-absent rules as validate.
+Register / login / upgrade use the **same sealed-session wire model as validate**: auto-`InitAsync` when needed, then AES-256-GCM outer envelopes. Inner bodies omit `appId` / `clientVersion` (binding comes from the crypto session). Optional `hwid` follows the same omit-when-absent rules as validate.
+
+**Breaking change (0.4.0):** plaintext client-auth bodies no longer work when the API has `CRYPTO_ENFORCE=true` (production).
 
 ```csharp
+// Reuses an active crypto session with validate when one already exists.
 var auth = await client.RegisterAsync(new RegisterParams
 {
     Username = "player1",
@@ -97,7 +100,7 @@ auth = await client.UpgradeAsync(new UpgradeParams
 Console.WriteLine(auth.SessionToken);
 ```
 
-Auth failures throw `SdkeyError` with `Code = AUTH_FAILED`, `Message` = server `error`, and `ServerCode` = server `code`.
+Auth failures throw `SdkeyError` with `Code = AUTH_FAILED`, `Message` = sealed plaintext `message`, and `ServerCode` = sealed plaintext `code`.
 
 ## Where `message` vs `error` appears
 
@@ -107,7 +110,7 @@ Per-app `responseMessages` can customize many strings. The SDK surfaces whatever
 |---|---|---|
 | Session init | *(none)* | `error` → `SdkeyError.Message` (`ServerCode` set) |
 | Sealed validate | `message` (`ValidateResult.Message`) | `message` (`ValidateResult.Message`) |
-| Client register/login/upgrade | *(none)* | `error` → `SdkeyError.Message` (`ServerCode` set) |
+| Sealed register/login/upgrade | `message` (inside sealed body) | `message` → `SdkeyError.Message` (`ServerCode` set) |
 
 ### Sealed validate success
 
@@ -140,13 +143,26 @@ Per-app `responseMessages` can customize many strings. The SDK surfaces whatever
 }
 ```
 
-### Init / auth failure (plaintext)
+### Init failure (plaintext)
 
 ```json
 {
   "success": false,
   "error": "Client version outdated",
   "code": "APP_OUTDATED"
+}
+```
+
+### Sealed auth failure (after open + verify)
+
+```json
+{
+  "success": false,
+  "code": "INVALID_CREDENTIALS",
+  "message": "Invalid username or password",
+  "sessionId": "...",
+  "timestamp": 1720000001,
+  "v": 1
 }
 ```
 
@@ -166,7 +182,7 @@ Per-app `responseMessages` can customize many strings. The SDK surfaces whatever
 
 - `InitAsync()` — challenge handshake; verifies the signed hello; derives the AES session key
 - `ValidateAsync(licenseKey, hwid?)` — sealed validate; **always** decrypts then verifies the Ed25519 signature before trusting `success`
-- `RegisterAsync(params)` / `LoginAsync(params)` / `UpgradeAsync(params)` — plaintext `/api/v1/client/*`
+- `RegisterAsync(params)` / `LoginAsync(params)` / `UpgradeAsync(params)` — sealed `/api/v1/client/*` (same outer envelope + verify order as validate)
 - `GetSession()` / `ClearSession()` — inspect or drop the local crypto session
 - `HardwareId.GetHardwareId()` — opt-in desktop HWID (SHA-256 hex); pass into validate / auth when binding to a machine
 
